@@ -1,0 +1,10 @@
+[Unit]
+Description=Check registered vcue events every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=2s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

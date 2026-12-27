@@ -1,0 +1,10 @@
+[Unit]
+Description=Check vcue watches and deliver due events
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/vcue/env
+UMask=0077
+ExecStart=%h/.local/bin/vcue reconcile
+TimeoutStartSec=5min
