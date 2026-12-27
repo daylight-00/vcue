@@ -228,3 +228,51 @@ printf '{"conversation_id":"%s","status":"SUCCESS"}' "$2""#,
     assert!(fail[0]["delivery"][0].as_str().unwrap().contains("active"));
     s.run(&["after", "1m", "--notify", "agy"], false);
 }
+
+#[test]
+fn durable_retry_is_per_target_and_keys_survive_restart() {
+    let s = Sandbox::new();
+    s.script("codex", "echo called >> calls");
+    s.script("curl", "cat >/dev/null; exit 7");
+    let args = [
+        "emit",
+        "result",
+        "--notify",
+        "codex,slack",
+        "--thread",
+        "t",
+        "--key",
+        "experiment-1",
+    ];
+    let e = s.run(&args, false);
+    assert!(e[0]["delivery"][1].as_str().unwrap().contains("retry in"));
+    assert_eq!(s.run(&args, true)["duplicate"], true);
+    assert_eq!(s.run(&["reconcile"], true), serde_json::json!([]));
+    let path = s.0.path().join("state/state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["pending"][0]["due"] = 0.into();
+    fs::write(&path, state.to_string()).unwrap();
+    s.script("curl", r#"cat >/dev/null; echo '{"ok":true}'"#);
+    let e = s.run(&["reconcile"], true);
+    assert_eq!(e[0]["delivery"][1], "Slack: accepted");
+    assert_eq!(
+        fs::read_to_string(s.0.path().join("calls")).unwrap(),
+        "called\n"
+    );
+    s.run(&["retry", "1", "--target", "slack"], false);
+}
+
+#[test]
+fn uncertain_delivery_needs_manual_retry() {
+    let s = Sandbox::new();
+    s.script("codex", "echo warning >&2");
+    s.run(
+        &["emit", "review", "--thread", "s", "--notify", "codex"],
+        false,
+    );
+    s.script("codex", "touch delivered");
+    s.run(&["reconcile"], true);
+    assert!(!s.0.path().join("delivered").exists());
+    s.run(&["retry", "1", "--target", "codex"], true);
+    assert!(s.0.path().join("delivered").exists());
+}

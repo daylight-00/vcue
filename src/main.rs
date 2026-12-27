@@ -1,5 +1,6 @@
 mod agent;
 mod delivery;
+mod outbox;
 mod slurm;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -64,6 +65,12 @@ enum Action {
     List,
     /// Show recent events and delivery outcomes
     History,
+    /// Resend a single outstanding delivery after checking the destination
+    Retry {
+        event: u64,
+        #[arg(long)]
+        target: Target,
+    },
     /// Stop watching without cancelling a Slurm job
     Cancel { id: u64 },
     /// Check all registered jobs and timers once, then exit
@@ -117,6 +124,9 @@ struct Route {
     /// Workspace for a headless agent (defaults to the registration directory)
     #[arg(long)]
     cwd: Option<PathBuf>,
+    /// Ignore duplicate registrations bearing this idempotency key
+    #[arg(long)]
+    key: Option<String>,
     /// Optional context or review instructions
     #[arg(long)]
     message: Option<String>,
@@ -249,6 +259,8 @@ impl Cue {
 
 #[derive(Serialize, Deserialize)]
 struct Event {
+    #[serde(default)]
+    event_id: u64,
     id: u64,
     at: u64,
     message: String,
@@ -260,6 +272,12 @@ struct State {
     seq: u64,
     active: Vec<Cue>,
     history: Vec<Event>,
+    #[serde(default)]
+    serial: u64,
+    #[serde(default)]
+    pending: Vec<outbox::Pending>,
+    #[serde(default)]
+    keys: Vec<(String, u64)>,
 }
 
 fn state_path() -> Result<PathBuf> {
@@ -280,6 +298,20 @@ fn state_path() -> Result<PathBuf> {
 }
 
 impl State {
+    fn trim(&mut self) {
+        let mut n = self.history.len().saturating_sub(500);
+        if n > 0 {
+            self.history.retain(|e| {
+                if n > 0 && !self.pending.iter().any(|p| p.event == e.event_id) {
+                    n -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     fn save(&self, path: &Path) -> Result<()> {
         let dir = path.parent().unwrap();
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -321,14 +353,13 @@ impl State {
         (data, failed)
     }
 
-    fn reconcile(&mut self, path: &Path, now: u64, only: Option<u64>, json: bool) -> Result<()> {
-        let (jobs, mut failed) = if only.is_some() {
+    fn reconcile(&mut self, path: &Path, now: u64, only: Option<u64>) -> Result<bool> {
+        let (jobs, failed) = if only.is_some() {
             (BTreeMap::new(), false)
         } else {
             self.poll()
         };
-        let mut fired = vec![];
-        let first = self.history.len();
+
         let mut changed = false;
         self.active.retain_mut(|cue| {
             if only.is_some_and(|id| id != cue.id) {
@@ -353,7 +384,9 @@ impl State {
                         message.push_str(" — ");
                         message.push_str(extra);
                     }
+                    self.serial += 1;
                     let event = Event {
+                        event_id: self.serial,
                         id: cue.id,
                         at: now,
                         message: format!("[vcue #{}] {message}", cue.id),
@@ -365,7 +398,14 @@ impl State {
                             .collect(),
                     };
                     self.history.push(event);
-                    fired.push(cue.route.clone());
+                    for index in 0..cue.route.notify.len() {
+                        self.pending.push(outbox::Pending::new(
+                            self.serial,
+                            index,
+                            cue.route.clone(),
+                            now,
+                        ));
+                    }
                     changed = true;
                     matches!(
                         cue.trigger,
@@ -381,47 +421,18 @@ impl State {
         if changed {
             self.save(path)?;
         }
-        for (i, route) in fired.into_iter().enumerate() {
-            let event = &mut self.history[first + i];
-            for (j, target) in route.notify.iter().copied().enumerate() {
-                event.delivery[j] = match delivery::deliver(target, &route, &event.message) {
-                    Ok(()) => format!(
-                        "{target:?}: {}",
-                        match target {
-                            Target::Log => "recorded",
-                            Target::Codex => "queued",
-                            Target::Slack => "accepted",
-                            Target::Claude | Target::Agy => "completed",
-                        }
-                    ),
-                    Err(e) => {
-                        failed = true;
-                        format!("{target:?}: {e:#}")
-                    }
-                };
-            }
-            if !json {
-                show_event(event);
-            }
-            self.save(path)?;
-        }
-        if json {
-            println!("{}", serde_json::to_string(&self.history[first..])?);
-        }
-        if self.history.len() > 500 {
-            self.history.drain(..self.history.len() - 500);
-            self.save(path)?;
-        }
-        ensure!(
-            !failed,
-            "one or more queries or deliveries failed; check vcue list and history"
-        );
-        Ok(())
+        Ok(failed)
     }
 }
 
 fn show_event(e: &Event) {
-    println!("{} {} [{}]", e.at, e.message, e.delivery.join(", "));
+    println!(
+        "event {}  {} {} [{}]",
+        e.event_id,
+        e.at,
+        e.message,
+        e.delivery.join(", ")
+    );
 }
 
 fn wait(job: Job, on: Condition, interval: u64, timeout: Option<u64>, json: bool) -> Result<()> {
@@ -474,6 +485,22 @@ fn wait(job: Job, on: Condition, interval: u64, timeout: Option<u64>, json: bool
     }
 }
 
+fn load(path: &Path) -> Result<(File, State)> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()
+        .context("another vcue operation is in progress")?;
+    let state: State = match fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).context("invalid state file")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((lock, state))
+}
+
 fn main() -> Result<()> {
     let Cli { action, json } = Cli::parse();
     match action {
@@ -487,18 +514,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     let path = state_path()?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    lock.try_lock()
-        .context("another vcue operation is in progress")?;
-    let mut state: State = match fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data).context("invalid state file")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let (lock, mut state) = load(&path)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let repeat = matches!(action, Action::Every(_));
     let (trigger, mut route) = match action {
@@ -553,7 +569,19 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Action::Reconcile => return state.reconcile(&path, now, None, json),
+        Action::Retry { event, target } => {
+            let _guard = outbox::guard(&path)?;
+            outbox::retry(&mut state, event, target, now)?;
+            state.save(&path)?;
+            drop(lock);
+            return outbox::flush(&path, now, Some(event), json, false);
+        }
+        Action::Reconcile => {
+            let _guard = outbox::guard(&path)?;
+            let failed = state.reconcile(&path, now, None)?;
+            drop(lock);
+            return outbox::flush(&path, now, None, json, failed);
+        }
         Action::Watch { job, on, route } => (
             Trigger::Watch {
                 job,
@@ -573,12 +601,33 @@ fn main() -> Result<()> {
         Action::Emit { text, route } => (Trigger::Emit { text }, route),
     };
     route.validate()?;
+    if let Some(key) = &route.key {
+        ensure!(
+            !key.trim().is_empty() && key.len() <= 256,
+            "expected 1..256 bytes for --key"
+        );
+        if let Some((_, id)) = state.keys.iter().find(|(k, _)| k == key) {
+            if json {
+                println!("{}", serde_json::json!({"id":id,"duplicate":true}));
+            } else {
+                println!("Already registered cue #{id}");
+            }
+            return Ok(());
+        }
+        state.keys.push((key.clone(), state.seq + 1));
+        if state.keys.len() > 500 {
+            state.keys.remove(0);
+        }
+    }
     state.seq += 1;
     let id = state.seq;
     let immediate = matches!(trigger, Trigger::Emit { .. });
     state.active.push(Cue { id, trigger, route });
     if immediate {
-        return state.reconcile(&path, now, Some(id), json);
+        state.reconcile(&path, now, Some(id))?;
+        let _guard = outbox::guard(&path)?;
+        drop(lock);
+        return outbox::flush(&path, now, Some(state.serial), json, false);
     }
     state.save(&path)?;
     if json {

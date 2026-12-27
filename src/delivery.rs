@@ -17,6 +17,15 @@ pub enum Target {
     Slack,
 }
 
+#[derive(Debug)]
+pub struct Retryable(pub &'static str);
+impl std::fmt::Display for Retryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Retryable {}
+
 pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()> {
     match target {
         Target::Log => {}
@@ -36,6 +45,9 @@ pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()
                 ])
                 .output()
                 .context("could not invoke codex")?;
+            if matches!(out.status.code(), Some(126 | 127)) {
+                return Err(Retryable("Codex unavailable").into());
+            }
             ensure!(out.status.success(), "Codex queue failed ({})", out.status);
             // queue --resume can exit successfully after a failed wakeup.
             ensure!(
@@ -78,8 +90,14 @@ pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()
             drop(stdin);
             let out = child.wait_with_output()?;
             write?;
+            if matches!(out.status.code(), Some(5..=7)) {
+                return Err(Retryable("Slack connection failed").into());
+            }
             ensure!(out.status.success(), "Slack request failed");
             let response: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            if response["error"] == "ratelimited" {
+                return Err(Retryable("Slack rate limited").into());
+            }
             ensure!(
                 response["ok"] == true,
                 "Slack rejected notification: {}",
