@@ -21,6 +21,7 @@ impl Sandbox {
             .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
             .env("VCUE_SLACK_TOKEN", "fake-token")
             .env("VCUE_SLACK_CHANNEL", "test")
+            .env("VCUE_WEBHOOK_URL", "https://example.invalid/private")
             .args(args)
             .arg("--json")
             .output()
@@ -90,7 +91,7 @@ fn destinations_are_independent_and_warnings_are_visible() {
         "codex",
         r#"printf '%s\n' "$@" > args; echo 'resume failed' >&2"#,
     );
-    s.script("curl", r#"cat > request; echo '{"ok":true}'"#);
+    s.script("curl", r#"cat > request; printf '{"ok":true}\n200'"#);
     s.run(
         &[
             "emit",
@@ -252,7 +253,7 @@ fn durable_retry_is_per_target_and_keys_survive_restart() {
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     state["pending"][0]["due"] = 0.into();
     fs::write(&path, state.to_string()).unwrap();
-    s.script("curl", r#"cat >/dev/null; echo '{"ok":true}'"#);
+    s.script("curl", r#"cat >/dev/null; printf '{"ok":true}\n200'"#);
     let e = s.run(&["reconcile"], true);
     assert_eq!(e[0]["delivery"][1], "Slack: accepted");
     assert_eq!(
@@ -317,4 +318,74 @@ fn campaign_uses_one_snapshot_and_allows_recovery() {
     fs::write(&snapshot,r#"{"drain":false,"campaigns":{"demo":{"total":3,"held":false,"done":2,"pending":0,"busy":0,"removed":1,"failed":0}}}"#).unwrap();
     assert_eq!(s.run(&["reconcile"], true).as_array().unwrap().len(), 1);
     assert_eq!(s.run(&["list"], true), serde_json::json!([]));
+}
+
+#[test]
+fn webhook_retries_keep_the_same_request_and_hide_url() {
+    let s = Sandbox::new();
+    s.script("curl", r#"echo "$@" > argv; cat > request; printf '\n503'"#);
+    s.run(&["emit", "example", "--notify", "webhook"], false);
+    let dir = s.0.path();
+    let first = fs::read_to_string(dir.join("request")).unwrap();
+    assert!(first.contains("Idempotency-Key: vcue-"));
+    assert!(first.contains("example.invalid/private"));
+    for name in ["argv", "state/state.json"] {
+        assert!(
+            !fs::read_to_string(dir.join(name))
+                .unwrap()
+                .contains("example.invalid")
+        );
+    }
+    assert!(
+        s.run(&["history"], true)[0]["delivery"][0]
+            .as_str()
+            .unwrap()
+            .contains("retry in 60s")
+    );
+    s.script("curl", r#"cat > request; printf '\n204'"#);
+    let retry = s.run(&["retry", "1", "--target", "webhook"], true);
+    assert_eq!(retry[0]["delivery"][0], "Webhook: accepted");
+    assert_eq!(first, fs::read_to_string(dir.join("request")).unwrap());
+    s.script("curl", r#"cat >/dev/null; printf '\n403'"#);
+    let e = s.run(&["emit", "denied", "--notify", "webhook"], false);
+    assert!(
+        e[0]["delivery"][0]
+            .as_str()
+            .unwrap()
+            .contains("review before retry")
+    );
+}
+
+#[test]
+fn mcp_exposes_only_scoped_read_tools() {
+    use std::{io::Write, process::Stdio};
+    let s = Sandbox::new();
+    s.run(&["emit", "hidden"], true);
+    s.run(&["emit", "visible", "--channel", "lab"], true);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vcue"))
+        .env_clear()
+        .env("VCUE_STATE_DIR", s.0.path().join("state"))
+        .args(["mcp", "--channel", "lab"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vcue_history"}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vcue_emit"}}
+"#).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert!(responses[2].to_string().contains("visible"));
+    assert!(!responses[2].to_string().contains("hidden"));
+    assert_eq!(responses[3]["error"]["code"], -32602);
 }

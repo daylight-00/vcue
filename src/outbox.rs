@@ -45,7 +45,7 @@ fn success(t: Target) -> &'static str {
         Target::Log => "recorded",
         Target::Codex => "queued",
         Target::Claude | Target::Agy => "completed",
-        Target::Slack => "accepted",
+        Target::Slack | Target::Webhook => "accepted",
     }
 }
 
@@ -57,15 +57,20 @@ fn event(state: &mut State, id: u64) -> Result<&mut Event> {
         .context("missing event")
 }
 
-pub fn flush(path: &Path, now: u64, only: Option<u64>, json: bool, mut failed: bool) -> Result<()> {
+pub fn flush(
+    path: &Path,
+    now: u64,
+    only: Option<(u64, Option<Target>)>,
+    json: bool,
+    mut failed: bool,
+) -> Result<()> {
     let mut touched = BTreeSet::new();
     loop {
         let (lock, mut state) = load(path)?;
-        let Some(p) = state
-            .pending
-            .iter_mut()
-            .find(|p| only.is_none_or(|id| p.event == id) && p.due.is_some_and(|due| due <= now))
-        else {
+        let Some(p) = state.pending.iter_mut().find(|p| {
+            only.is_none_or(|(id, t)| p.event == id && t.is_none_or(|target| p.target() == target))
+                && p.due.is_some_and(|due| due <= now)
+        }) else {
             let events: Vec<_> = state
                 .history
                 .iter()
@@ -87,10 +92,10 @@ pub fn flush(path: &Path, now: u64, only: Option<u64>, json: bool, mut failed: b
         let attempt = p.attempts;
         let item = event(&mut state, id)?;
         item.delivery[index] = format!("{target:?}: in flight or interrupted");
-        let message = item.message.clone();
+        let snapshot = item.clone();
         state.save(path)?;
         drop(lock);
-        let outcome = delivery::deliver(target, &route, &message);
+        let outcome = delivery::deliver(target, &route, &snapshot);
         let (_lock, mut state) = load(path)?;
         let pos = state
             .pending

@@ -15,6 +15,7 @@ pub enum Target {
     Claude,
     Agy,
     Slack,
+    Webhook,
 }
 
 #[derive(Debug)]
@@ -26,7 +27,8 @@ impl std::fmt::Display for Retryable {
 }
 impl std::error::Error for Retryable {}
 
-pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()> {
+pub fn deliver(target: Target, route: &crate::Route, event: &crate::Event) -> Result<()> {
+    let message = &event.message;
     match target {
         Target::Log => {}
         Target::Claude | Target::Agy => return crate::agent::run(target, route, message),
@@ -34,6 +36,8 @@ pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()
             let thread = route.thread.as_deref().context("missing Codex thread")?;
             let out = Command::new("timeout")
                 .args([
+                    "-k",
+                    "5s",
                     "30s",
                     "codex",
                     "queue",
@@ -55,6 +59,22 @@ pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()
                 "Codex returned a warning; check the thread before retrying"
             );
         }
+        Target::Webhook => {
+            let url = env::var("VCUE_WEBHOOK_URL").context("missing VCUE_WEBHOOK_URL")?;
+            ensure!(
+                url.starts_with("https://")
+                    && !url.contains(char::is_whitespace)
+                    && !url.contains(char::is_control),
+                "expected HTTPS webhook URL"
+            );
+            let body = serde_json::json!({"event_id":event.event_id,"cue_id":event.id,"at":event.at,"message":message});
+            post(
+                &url,
+                &format!("Idempotency-Key: vcue-{}-{}", event.at, event.event_id),
+                body,
+                true,
+            )?;
+        }
         Target::Slack => {
             let token = env::var("VCUE_SLACK_TOKEN").context("missing VCUE_SLACK_TOKEN")?;
             let channel = env::var("VCUE_SLACK_CHANNEL").context("missing VCUE_SLACK_CHANNEL")?;
@@ -66,35 +86,13 @@ pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()
                 "invalid Slack token"
             );
             let body = serde_json::json!({"channel":channel,"text":message,"mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
-            // Neither the token nor user message belongs in the process list.
-            let mut child = Command::new("curl")
-                .args([
-                    "-q",
-                    "-fsS",
-                    "--max-time",
-                    "15",
-                    "--config",
-                    "-",
-                    "https://slack.com/api/chat.postMessage",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let mut stdin = child.stdin.take().unwrap();
-            let data = serde_json::to_string(&body.to_string())?;
-            let write = writeln!(
-                stdin,
-                "header = \"Authorization: Bearer {token}\"\nheader = \"Content-Type: application/json\"\ndata = {data}"
-            );
-            drop(stdin);
-            let out = child.wait_with_output()?;
-            write?;
-            if matches!(out.status.code(), Some(5..=7)) {
-                return Err(Retryable("Slack connection failed").into());
-            }
-            ensure!(out.status.success(), "Slack request failed");
-            let response: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+            let bytes = post(
+                "https://slack.com/api/chat.postMessage",
+                &format!("Authorization: Bearer {token}"),
+                body,
+                false,
+            )?;
+            let response: serde_json::Value = serde_json::from_slice(&bytes)?;
             if response["error"] == "ratelimited" {
                 return Err(Retryable("Slack rate limited").into());
             }
@@ -106,4 +104,50 @@ pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()
         }
     }
     Ok(())
+}
+
+// Put URLs, credentials and request bodies on stdin. Never follow redirects.
+fn post(url: &str, header: &str, body: serde_json::Value, idempotent: bool) -> Result<Vec<u8>> {
+    let mut child = Command::new("curl")
+        .args([
+            "-q",
+            "-sS",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "1048576",
+            "--write-out",
+            "\\n%{http_code}",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("curl stdin")?;
+    let write = writeln!(
+        stdin,
+        "url = {}\nheader = {}\nheader = \"Content-Type: application/json\"\ndata = {}",
+        serde_json::to_string(url)?,
+        serde_json::to_string(header)?,
+        serde_json::to_string(&body.to_string())?
+    );
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    write?;
+    if matches!(out.status.code(), Some(5..=7)) {
+        return Err(Retryable("connection failed").into());
+    }
+    ensure!(out.status.success(), "HTTP client failed ({})", out.status);
+    let mut parts = out.stdout.rsplitn(2, |b| *b == b'\n');
+    let code = std::str::from_utf8(parts.next().context("missing HTTP status")?)?.parse::<u16>()?;
+    if code == 429 || idempotent && (500..600).contains(&code) {
+        return Err(Retryable("temporary HTTP failure").into());
+    }
+    ensure!((200..300).contains(&code), "HTTP {code}");
+    Ok(parts.next().unwrap_or_default().to_vec())
 }

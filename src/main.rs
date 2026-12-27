@@ -1,6 +1,7 @@
 mod agent;
 mod campaign;
 mod delivery;
+mod mcp;
 mod outbox;
 mod slurm;
 mod watch;
@@ -40,6 +41,11 @@ enum Action {
         interval: u64,
         #[arg(long,value_parser=duration)]
         timeout: Option<u64>,
+    },
+    /// Serve read-only MCP tools over stdio and optionally forward new tagged events
+    Mcp {
+        #[arg(long,value_parser=channel_name)]
+        channel: Option<String>,
     },
     /// Inspect local tools without sending prompts or notifications
     Doctor,
@@ -94,6 +100,17 @@ struct Timer {
     route: Route,
 }
 
+fn channel_name(s: &str) -> Result<String> {
+    ensure!(
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "expected a short channel name"
+    );
+    Ok(s.into())
+}
+
 fn duration(s: &str) -> Result<u64> {
     let n = s
         .len()
@@ -133,6 +150,9 @@ struct Route {
     /// Ignore duplicate registrations bearing this idempotency key
     #[arg(long)]
     key: Option<String>,
+    /// Tag the event for a named local MCP channel
+    #[arg(long,value_parser=channel_name)]
+    channel: Option<String>,
     /// Optional context or review instructions
     #[arg(long)]
     message: Option<String>,
@@ -240,8 +260,9 @@ impl Cue {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Event {
+    channel: Option<String>,
     #[serde(default)]
     event_id: u64,
     id: u64,
@@ -282,15 +303,12 @@ fn state_path() -> Result<PathBuf> {
 
 impl State {
     fn trim(&mut self) {
-        let mut n = self.history.len().saturating_sub(500);
-        if n > 0 {
+        let excess = self.history.len().saturating_sub(500);
+        if excess > 0 {
+            let mut index = 0;
             self.history.retain(|e| {
-                if n > 0 && !self.pending.iter().any(|p| p.event == e.event_id) {
-                    n -= 1;
-                    false
-                } else {
-                    true
-                }
+                index += 1;
+                index > excess || self.pending.iter().any(|p| p.event == e.event_id)
             });
         }
     }
@@ -347,6 +365,7 @@ impl State {
                     }
                     self.serial += 1;
                     let event = Event {
+                        channel: cue.route.channel.clone(),
                         event_id: self.serial,
                         id: cue.id,
                         at: now,
@@ -420,6 +439,7 @@ fn main() -> Result<()> {
             interval,
             timeout,
         } => return watch::wait(watch, interval, timeout, json),
+        Action::Mcp { channel } => return mcp::serve(&state_path()?, channel.as_deref()),
         Action::Doctor => return agent::doctor(json),
         _ => {}
     }
@@ -428,7 +448,7 @@ fn main() -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let repeat = matches!(action, Action::Every(_));
     let (trigger, mut route) = match action {
-        Action::Wait { .. } | Action::Doctor => unreachable!(),
+        Action::Wait { .. } | Action::Doctor | Action::Mcp { .. } => unreachable!(),
         Action::List => {
             if json {
                 println!("{}", serde_json::to_string(&state.active)?);
@@ -483,7 +503,7 @@ fn main() -> Result<()> {
             outbox::retry(&mut state, event, target, now)?;
             state.save(&path)?;
             drop(lock);
-            return outbox::flush(&path, now, Some(event), json, false);
+            return outbox::flush(&path, now, Some((event, Some(target))), json, false);
         }
         Action::Reconcile => {
             let _guard = outbox::guard(&path)?;
@@ -536,7 +556,7 @@ fn main() -> Result<()> {
         state.reconcile(&path, now, Some(id))?;
         let _guard = outbox::guard(&path)?;
         drop(lock);
-        return outbox::flush(&path, now, Some(state.serial), json, false);
+        return outbox::flush(&path, now, Some((state.serial, None)), json, false);
     }
     state.save(&path)?;
     if json {

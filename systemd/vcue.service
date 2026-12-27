@@ -7,4 +7,5 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-%h/.config/vcue/env
 UMask=0077
 ExecStart=%h/.local/bin/vcue reconcile
-TimeoutStartSec=5min
+# Each external call has its own timeout. A batch may contain several agents.
+TimeoutStartSec=infinity
