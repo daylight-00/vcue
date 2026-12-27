@@ -13,8 +13,12 @@ vcue history
 ```
 
 By default all messages stay in local history. Choose destinations explicitly
-with `--notify codex`, `--notify slack` or `--notify slack,codex`.
-Each registration is independent. Use `vcue cancel 2` to remove cue 2.
+with `--notify codex`, `--notify claude`, `--notify agy`, `--notify slack`,
+`--notify webhook` or a comma-separated combination.
+Use a unique `--key run-42-end` to make registration or emission idempotent.
+The last 500 distinct keys are shared across commands, including fired and
+cancelled cues. A duplicate returns the original cue ID and ignores new options.
+Without a key each registration is independent. Use `vcue cancel 2` to remove cue 2.
 This leaves the Slurm job alone.
 
 ## Install on Linux
@@ -24,9 +28,15 @@ From a checkout with a recent stable Rust toolchain and GNU coreutils:
 ```sh
 cargo install --locked --path . --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
+vcue doctor
 vcue emit "Local test"
 vcue history
 ```
+
+`vcue doctor` checks local CLI capabilities and environment variables without
+sending a message. Check the timer environment separately. The service waits
+for the batch to finish, with individual timeouts on queries and deliveries.
+Long agent turns can delay subsequent checks.
 
 Registration saves a cue. Run `vcue reconcile` manually, from cron, or with
 the provided systemd user timer. To check every minute:
@@ -76,6 +86,37 @@ or a connection issue. Polling can miss transitions between checks.
 Register near submission time and cancel stale watches before IDs are reused.
 Slurm success alone says nothing about the validity of experiment outputs.
 
+## Multiple jobs and foreground waits
+
+```sh
+vcue watch east:123 west:456 --on completed
+vcue watch east:123 west:456 --any --on failure --notify slack
+vcue wait east:123 west:456 --interval 30s --timeout 6h --json
+```
+
+All jobs must match by default. Each match is remembered across polls.
+Use `--any` for the first matching poll. Register both watches above to
+distinguish total success from an early failure. `wait` polls in the current
+process and prints one matching event without writing state. It exits nonzero
+on timeout or when a match becomes impossible. Query errors go to stderr
+and polling continues. This works with a client that monitors command output.
+
+## Dispatcher campaigns
+
+```sh
+vcue campaign run42 --adapter ./project_pool.py --on completed
+vcue campaign run42 --host east --adapter /srv/project/pool.py --on blocked
+```
+
+Use a trusted Python adapter that prints dispatcher status JSON when invoked
+with `status`. Specify a virtual environment with `--python /path/to/python`.
+The report contains a `campaigns` map keyed by name, with counts for
+`total`, `done`, `pending`, `busy`, `failed`, `removed` and a `held` flag.
+`completed` requires at least one done shard and all others done or removed.
+`failure` fires on any failed shard. `blocked` covers failed or held campaigns.
+`drained` requires the top-level `drain` flag and no busy shard in this campaign.
+Each watch fires once. A completion watch survives failures while shards retry.
+
 ## Agent reminders
 
 ```sh
@@ -98,7 +139,42 @@ Durations accept a positive integer followed by s, m, h or d. With
 job is RUNNING and its terminal record retires the reminder. Register a
 separate watch for the final report.
 
-## Slack and explicit events
+### Claude Code and Antigravity
+
+```sh
+vcue watch east:123 --notify claude --claude-session "$SESSION_UUID"
+vcue after 30m --notify agy --agy-conversation "$CONVERSATION_UUID" --cwd "$PWD"
+```
+
+Use a saved, idle conversation. Supply the full UUID via the flag or set
+`CLAUDE_CODE_SESSION_ID` or `AGY_CONVERSATION_ID` yourself. The workspace
+defaults to the registration directory. These adapters invoke a headless turn
+with [Claude Code](https://code.claude.com/docs/en/headless) or
+[Antigravity](https://antigravity.google/docs/cli/headless/) and verify the
+returned ID and success status. They allow 180 seconds and keep the CLI's
+normal permissions. Treat prompts and workspaces as trusted. Claude sessions
+reported active by `claude agents --json` require manual review. A headless
+turn may not appear in an already running terminal.
+
+### MCP and Claude Channels
+
+Configure a local stdio MCP server with command `vcue` and arguments
+`["mcp"]`. It exposes read-only `vcue_list` and `vcue_history` (latest 50)
+tools. For a live channel use arguments `["mcp", "--channel", "lab"]`
+and enable that server in a compatible client following the
+[Claude Channels instructions](https://code.claude.com/docs/en/channels-reference).
+
+```sh
+vcue watch east:123 --channel lab --message "Review the final metrics"
+```
+
+A named server scopes both tools to its tag. It checks local state every
+second while connected and sends new matching events to each listener.
+No replay or acknowledgment is provided. Use history to catch up. Tags are
+filters within one user's state. Only connect trusted clients. Scheduled
+events still require reconciliation.
+
+## Slack, webhooks and explicit events
 
 Slack delivery requires curl and a bot with permission to post to the target
 channel. Set `VCUE_SLACK_TOKEN` and `VCUE_SLACK_CHANNEL` in the calling
@@ -114,18 +190,28 @@ vcue watch cluster:12345 --on terminal --notify slack,codex --thread "$THREAD_ID
 script or a dispatcher. Watches and credentials stay on the machine running
 vcue. There is no inbound network listener.
 
+For an outgoing webhook set `VCUE_WEBHOOK_URL` to an HTTPS endpoint in
+the delivery environment and use `--notify webhook`. The JSON POST contains
+`event_id`, `cue_id`, `at` (Unix seconds) and `message`. Return a 2xx code.
+Deduplicate retries using the stable `Idempotency-Key` header per vcue
+instance. Redirects are disabled.
+
 ## State and delivery
 
 - State lives in `$XDG_STATE_HOME/vcue` or `~/.local/state/vcue`. Use
   `VCUE_STATE_DIR` for an isolated instance. The timer must see the same path.
 - A file lock serializes operations. A concurrent command may return busy.
   Reconciliation makes no SSH connections when no job cues are registered.
-- History retains the last 500 events. Messages and destinations may appear
-  in local state or the user journal. Slack credentials are read at delivery.
-- Each event is saved before delivery. A crash or warning can leave a pending
-  or uncertain outcome. Inspect history and the destination before manually
-  resending with `emit`. External sends are not retried automatically.
+- History retains the latest 500 events plus older outstanding deliveries.
+  Messages and destinations may appear in state or the user journal.
+  Slack and webhook secrets are read at delivery.
+- Each destination is tracked separately. Known transient failures such as
+  connection refusal, rate limits and webhook 5xx responses are retried on
+  reconciliation after 1, 5 and 15 minutes. Successful targets stay complete.
+- Check `vcue history --json` and the destination before retrying a warning,
+  timeout or interrupted attempt. Use `vcue retry 42 --target webhook` with
+  the **event ID**. The cue number in the message can span multiple events.
+  Old 0.1 history entries have event ID zero and cannot be retried.
 - Use `--json` for machine-readable output. History timestamps are Unix seconds.
 
-Run `cargo test --locked` for isolated tests using simulated SSH, Slurm, Slack
-and Codex commands.
+Run `cargo test --locked` for isolated CLI and protocol tests.
