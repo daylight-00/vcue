@@ -24,12 +24,12 @@ impl Pending {
             due: Some(now),
         }
     }
-    fn target(&self) -> Target {
-        self.route.notify[self.index]
+    fn target(&self) -> &Target {
+        &self.route.notify[self.index]
     }
 }
 
-pub fn retry(state: &mut State, event: u64, target: Target, now: u64) -> Result<()> {
+pub fn retry(state: &mut State, event: u64, target: &Target, now: u64) -> Result<()> {
     let p = state
         .pending
         .iter_mut()
@@ -40,8 +40,9 @@ pub fn retry(state: &mut State, event: u64, target: Target, now: u64) -> Result<
     Ok(())
 }
 
-fn success(t: Target) -> &'static str {
+fn success(t: &Target) -> &'static str {
     match t {
+        Target::Custom(_) => "completed",
         Target::Log => "recorded",
         Target::Codex => "queued",
         Target::Claude | Target::Agy => "completed",
@@ -68,8 +69,9 @@ pub fn flush(
     loop {
         let (lock, mut state) = load(path)?;
         let Some(p) = state.pending.iter_mut().find(|p| {
-            only.is_none_or(|(id, t)| p.event == id && t.is_none_or(|target| p.target() == target))
-                && p.due.is_some_and(|due| due <= now)
+            only.as_ref().is_none_or(|(id, t)| {
+                p.event == *id && t.as_ref().is_none_or(|target| p.target() == target)
+            }) && p.due.is_some_and(|due| due <= now)
         }) else {
             let events: Vec<_> = state
                 .history
@@ -85,17 +87,17 @@ pub fn flush(
             }
             break;
         };
-        let (id, index, target, route) = (p.event, p.index, p.target(), p.route.clone());
+        let (id, index, target, route) = (p.event, p.index, p.target().clone(), p.route.clone());
         // An interrupted in-flight attempt remains uncertain, never auto-replayed.
         p.due = None;
         p.attempts += 1;
         let attempt = p.attempts;
         let item = event(&mut state, id)?;
-        item.delivery[index] = format!("{target:?}: in flight or interrupted");
+        item.delivery[index] = format!("{target}: in flight or interrupted");
         let snapshot = item.clone();
         state.save(path)?;
         drop(lock);
-        let outcome = delivery::deliver(target, &route, &snapshot);
+        let outcome = delivery::deliver(&target, &route, &snapshot);
         let (_lock, mut state) = load(path)?;
         let pos = state
             .pending
@@ -105,14 +107,14 @@ pub fn flush(
         let status = match outcome {
             Ok(()) => {
                 state.pending.remove(pos);
-                format!("{target:?}: {}", success(target))
+                format!("{target}: {}", success(&target))
             }
             Err(e) => {
                 failed = true;
                 let retryable = e.is::<delivery::Retryable>()
                     || e.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-                let mut status = format!("{target:?}: {e:#}");
+                let mut status = format!("{target}: {e:#}");
                 if retryable && attempt <= 3 {
                     let delay = [60, 300, 900][attempt - 1];
                     state.pending[pos].due = Some(now + delay);

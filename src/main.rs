@@ -2,6 +2,7 @@ mod agent;
 mod campaign;
 mod delivery;
 mod mcp;
+mod notify;
 mod outbox;
 mod slurm;
 mod watch;
@@ -132,12 +133,15 @@ fn duration(s: &str) -> Result<u64> {
 
 #[derive(Args, Clone, Default, Serialize, Deserialize)]
 struct Route {
-    /// Comma-separated destinations (local history is always kept)
+    /// Comma-separated log, codex, claude, agy, slack, webhook or configured names
     #[arg(long, value_delimiter = ',', default_value = "log")]
     notify: Vec<Target>,
     /// Codex thread UUID or name (defaults to CODEX_THREAD_ID at registration)
     #[arg(long)]
     thread: Option<String>,
+    /// Session ID for configured commands using {session}
+    #[arg(long)]
+    session: Option<String>,
     /// Claude Code session UUID
     #[arg(long)]
     claude_session: Option<String>,
@@ -166,20 +170,7 @@ impl Route {
                 "duplicate notification destination"
             );
         }
-        if self.notify.contains(&Target::Codex) {
-            let t = self
-                .thread
-                .take()
-                .or_else(|| env::var("CODEX_THREAD_ID").ok())
-                .context("set --thread or CODEX_THREAD_ID")?;
-            ensure!(
-                !t.trim().is_empty() && !t.starts_with('-'),
-                "invalid thread"
-            );
-            self.thread = Some(t);
-        } else {
-            ensure!(self.thread.is_none(), "--thread requires --notify codex");
-        }
+        notify::validate(self)?;
         agent::validate(self)
     }
 }
@@ -374,7 +365,7 @@ impl State {
                             .route
                             .notify
                             .iter()
-                            .map(|t| format!("{t:?}: pending"))
+                            .map(|t| format!("{t}: pending"))
                             .collect(),
                     };
                     self.history.push(event);
@@ -500,7 +491,7 @@ fn main() -> Result<()> {
         }
         Action::Retry { event, target } => {
             let _guard = outbox::guard(&path)?;
-            outbox::retry(&mut state, event, target, now)?;
+            outbox::retry(&mut state, event, &target, now)?;
             state.save(&path)?;
             drop(lock);
             return outbox::flush(&path, now, Some((event, Some(target))), json, false);

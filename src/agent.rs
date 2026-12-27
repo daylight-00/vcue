@@ -40,7 +40,10 @@ pub fn validate(route: &mut Route) -> Result<()> {
             ensure!(id.is_none(), "{flag} requires the matching destination");
         }
     }
-    if route.claude_session.is_some() || route.agy_conversation.is_some() {
+    if route.claude_session.is_some()
+        || route.agy_conversation.is_some()
+        || route.notify.iter().any(|t| matches!(t, Target::Custom(_)))
+    {
         let cwd = route
             .cwd
             .take()
@@ -49,12 +52,15 @@ pub fn validate(route: &mut Route) -> Result<()> {
         ensure!(cwd.is_dir(), "--cwd must be a directory");
         route.cwd = Some(cwd);
     } else {
-        ensure!(route.cwd.is_none(), "--cwd requires claude or agy");
+        ensure!(
+            route.cwd.is_none(),
+            "--cwd requires claude, agy or a configured command"
+        );
     }
     Ok(())
 }
 
-pub fn run(target: Target, route: &Route, message: &str) -> Result<()> {
+pub fn run(target: &Target, route: &Route, message: &str) -> Result<()> {
     let cwd = route.cwd.as_ref().context("missing agent workspace")?;
     let (bin, flag, id, field) = match target {
         Target::Claude => (
@@ -72,16 +78,11 @@ pub fn run(target: Target, route: &Route, message: &str) -> Result<()> {
         _ => unreachable!(),
     };
     let id = id.context("missing session ID")?;
-    let command = |limit: &str| {
-        let mut cmd = Command::new("timeout");
-        cmd.current_dir(cwd)
-            .args(["-k", "5s", limit, bin])
-            .env_remove("VCUE_SLACK_TOKEN")
-            .env_remove("VCUE_WEBHOOK_URL");
-        cmd
-    };
-    if target == Target::Claude {
-        let list = command("10s").args(["agents", "--json"]).output()?;
+    if *target == Target::Claude {
+        let list = crate::notify::command(bin, "10s")
+            .current_dir(cwd)
+            .args(["agents", "--json"])
+            .output()?;
         ensure!(
             list.status.success(),
             "cannot check running Claude sessions"
@@ -94,7 +95,8 @@ pub fn run(target: Target, route: &Route, message: &str) -> Result<()> {
             "Claude session is active; use vcue wait or Channels"
         );
     }
-    let out = command("180s")
+    let out = crate::notify::command(bin, "180s")
+        .current_dir(cwd)
         .args([flag, id, "--output-format", "json", "-p", message])
         .output()?;
     ensure!(out.status.success(), "{bin} exited with {}", out.status);

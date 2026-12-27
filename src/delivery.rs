@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -7,7 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
     Log,
@@ -16,6 +15,31 @@ pub enum Target {
     Agy,
     Slack,
     Webhook,
+    #[serde(untagged)]
+    Custom(String),
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Custom(name) => f.write_str(name),
+            _ => write!(f, "{self:?}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Target {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        ensure!(
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "invalid destination name"
+        );
+        Ok(serde_json::from_value(serde_json::Value::String(s.into()))?)
+    }
 }
 
 #[derive(Debug)]
@@ -27,19 +51,16 @@ impl std::fmt::Display for Retryable {
 }
 impl std::error::Error for Retryable {}
 
-pub fn deliver(target: Target, route: &crate::Route, event: &crate::Event) -> Result<()> {
+pub fn deliver(target: &Target, route: &crate::Route, event: &crate::Event) -> Result<()> {
     let message = &event.message;
     match target {
+        Target::Custom(name) => return crate::notify::run(name, route, event),
         Target::Log => {}
         Target::Claude | Target::Agy => return crate::agent::run(target, route, message),
         Target::Codex => {
             let thread = route.thread.as_deref().context("missing Codex thread")?;
-            let out = Command::new("timeout")
+            let out = crate::notify::command("codex", "30s")
                 .args([
-                    "-k",
-                    "5s",
-                    "30s",
-                    "codex",
                     "queue",
                     "--thread",
                     thread,

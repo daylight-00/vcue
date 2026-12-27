@@ -1,6 +1,6 @@
 [package]
 name = "vcue"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Event notifications and agent wakeups for Slurm jobs and timers"
 repository = "https://github.com/daylight-00/vcue"
@@ -12,3 +12,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shell-words = "1"
 tempfile = "3"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

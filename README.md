@@ -101,6 +101,49 @@ process and prints one matching event without writing state. It exits nonzero
 on timeout or when a match becomes impossible. Query errors go to stderr
 and polling continues. This works with a client that monitors command output.
 
+## Custom destinations
+
+Add a named command to `~/.config/vcue/config.toml` (or
+`$XDG_CONFIG_HOME/vcue/config.toml`). Built-in destinations work without
+this file and their names are reserved.
+
+```toml
+[notify.desktop]
+command = ["notify-send", "vcue", "{message}"]
+
+[notify.review]
+command = ["/opt/lab/review", "--session", "{session}", "--event", "{event_id}", "{message}"]
+```
+
+```sh
+vcue watch east:123 --notify desktop
+vcue watch east:123 west:456 --notify review --session run42
+vcue emit "Campaign finished" --key run42-end --notify desktop,review --session run42
+```
+
+Use the last pattern in a dispatcher that already knows when a campaign ends.
+Run it on the machine with the desired vcue environment. For dispatchers
+without an event hook, use the campaign watcher below.
+
+Each placeholder occupies one argument. `{message}` is required and includes
+the cue prefix. `{cue_id}` identifies the registration, `{event_id}` identifies
+one occurrence, `{session}` takes `--session`, and `{thread}` takes `--thread`
+or the registration-time `CODEX_THREAD_ID`. A single registration shares
+these values across destinations.
+
+Only configure trusted programs. Use an absolute path or a program available
+on the timer's PATH. vcue passes arguments directly without shell expansion.
+Keep secrets out of arguments and never pass messages as shell code.
+Commands run in the registration directory or `--cwd` with a 180-second
+timeout. Standard streams are discarded. Exit 0 confirms command success,
+75 requests a retry, and other nonzero exits require review. A custom
+agent wrapper must check its own session and response. The built-in agent
+adapters retain their provider-specific checks.
+
+Only the destination name and route context are saved. Delivery and retries
+read the current config, so editing a command also changes pending deliveries.
+Use a new name to change the command for future registrations only.
+
 ## Dispatcher campaigns
 
 ```sh

@@ -18,6 +18,7 @@ impl Sandbox {
             .current_dir(root)
             .env_clear()
             .env("VCUE_STATE_DIR", root.join("state"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
             .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
             .env("VCUE_SLACK_TOKEN", "fake-token")
             .env("VCUE_SLACK_CHANNEL", "test")
@@ -388,4 +389,99 @@ fn mcp_exposes_only_scoped_read_tools() {
     assert!(responses[2].to_string().contains("visible"));
     assert!(!responses[2].to_string().contains("hidden"));
     assert_eq!(responses[3]["error"]["code"], -32602);
+}
+
+impl Sandbox {
+    fn config(&self, text: &str) {
+        let dir = self.0.path().join("config/vcue");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), text).unwrap();
+    }
+}
+
+#[test]
+fn custom_command_preserves_arguments_and_context() {
+    let s = Sandbox::new();
+    s.config(
+        r#"[notify.lab]
+command=["capture","{session}","{thread}","{event_id}","{cue_id}","{message}"]"#,
+    );
+    s.script(
+        "capture",
+        r#"test -z "$VCUE_SLACK_TOKEN$VCUE_WEBHOOK_URL"
+test "$#" -eq 5
+printf '%s\n' "$@" > captured
+echo ignored"#,
+    );
+    s.script("ssh", "printf '8|COMPLETED|0:0|2024|2024\\n@QUEUE\\n'");
+    let msg = "hello ' \" $(touch injected) {thread}\nsecond line";
+    s.run(&["after", "1d"], true);
+    s.run(
+        &[
+            "watch",
+            "east:8",
+            "--notify",
+            "log,lab",
+            "--session",
+            "my session",
+            "--thread",
+            "thread-1",
+            "--message",
+            msg,
+        ],
+        true,
+    );
+    let event = s.run(&["reconcile"], true);
+    assert_eq!(event[0]["delivery"][1], "lab: completed");
+    let captured = fs::read_to_string(s.0.path().join("captured")).unwrap();
+    assert!(captured.starts_with("my session\nthread-1\n1\n2\n[vcue #2]"));
+    assert!(captured.ends_with(&format!("{msg}\n")));
+    assert!(!s.0.path().join("injected").exists());
+}
+
+#[test]
+fn custom_destinations_fail_early_and_do_not_override_builtins() {
+    let s = Sandbox::new();
+    for config in [
+        "",
+        r#"[notify.codex]
+command=["cmd","{message}"]"#,
+        r#"[notify.lab]
+command=["cmd","{session}","{message}"]"#,
+        r#"[notify.lab]
+command=["cmd","{typo}","{message}"]"#,
+        r#"[notify.lab]
+command=["cmd","--text={message}"]"#,
+    ] {
+        s.config(config);
+        s.run(&["after", "1m", "--notify", "lab"], false);
+    }
+    assert_eq!(s.run(&["list"], true), serde_json::json!([]));
+    s.config("bad syntax");
+    s.run(&["emit", "local"], true);
+}
+
+#[test]
+fn custom_retry_uses_current_config_and_preserves_event_id() {
+    let s = Sandbox::new();
+    s.config(
+        r#"[notify.lab]
+command=["fail","{message}"]"#,
+    );
+    s.script("fail", "exit 75");
+    let e = s.run(&["emit", "test", "--notify", "lab"], false);
+    assert!(
+        e[0]["delivery"][0]
+            .as_str()
+            .unwrap()
+            .contains("retry in 60s")
+    );
+    s.config(
+        r#"[notify.lab]
+command=["capture","{event_id}","{message}"]"#,
+    );
+    s.script("capture", r#"echo "$1" > id"#);
+    s.run(&["retry", "1", "--target", "lab"], true);
+    assert_eq!(fs::read_to_string(s.0.path().join("id")).unwrap(), "1\n");
+    s.run(&["retry", "1", "--target", "lab"], false);
 }
