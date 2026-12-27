@@ -276,3 +276,45 @@ fn uncertain_delivery_needs_manual_retry() {
     s.run(&["retry", "1", "--target", "codex"], true);
     assert!(s.0.path().join("delivered").exists());
 }
+
+#[test]
+fn multi_host_all_remembers_and_any_can_fire_early() {
+    let s = Sandbox::new();
+    s.script(
+        "ssh",
+        "printf '1|COMPLETED|0:0|2025|2025\\n@QUEUE\\n2|RUNNING\\n'",
+    );
+    s.run(&["wait", "east:1", "west:2", "--any"], true);
+    s.run(&["watch", "east:1", "west:2", "--on", "completed"], true);
+    assert_eq!(s.run(&["reconcile"], true), serde_json::json!([]));
+    s.script("ssh", "printf '2|COMPLETED|0:0|2025|2025\\n@QUEUE\\n'");
+    let e = s.run(&["reconcile"], true);
+    let msg = e[0]["message"].as_str().unwrap();
+    assert!(msg.contains("east:1") && msg.contains("west:2"));
+    s.run(&["watch", "east:1", "east:1"], false);
+}
+
+#[test]
+fn campaign_uses_one_snapshot_and_allows_recovery() {
+    let s = Sandbox::new();
+    s.script(
+        "python3",
+        "test \"$2\" = status; echo called >> calls; cat snapshot",
+    );
+    for event in ["failure", "completed"] {
+        s.run(
+            &["campaign", "demo", "--adapter", "python3", "--on", event],
+            true,
+        );
+    }
+    let snapshot = s.0.path().join("snapshot");
+    fs::write(&snapshot,r#"{"drain":false,"campaigns":{"demo":{"total":3,"held":false,"done":0,"pending":1,"busy":0,"removed":1,"failed":1}}}"#).unwrap();
+    assert_eq!(s.run(&["reconcile"], true).as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::read_to_string(s.0.path().join("calls")).unwrap(),
+        "called\n"
+    );
+    fs::write(&snapshot,r#"{"drain":false,"campaigns":{"demo":{"total":3,"held":false,"done":2,"pending":0,"busy":0,"removed":1,"failed":0}}}"#).unwrap();
+    assert_eq!(s.run(&["reconcile"], true).as_array().unwrap().len(), 1);
+    assert_eq!(s.run(&["list"], true), serde_json::json!([]));
+}

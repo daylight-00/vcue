@@ -12,14 +12,7 @@ impl FromStr for Job {
     type Err = anyhow::Error;
     fn from_str(input: &str) -> Result<Self> {
         let (host, id) = input.split_once(':').context("expected HOST:JOB_ID")?;
-        ensure!(
-            !host.is_empty()
-                && !host.starts_with('-')
-                && host
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"@._-".contains(&c)),
-            "invalid SSH destination"
-        );
+        validate_host(host)?;
         ensure!(
             valid_id(id),
             "expected a numeric job ID or one array element"
@@ -29,6 +22,18 @@ impl FromStr for Job {
             id: id.into(),
         })
     }
+}
+
+pub fn validate_host(host: &str) -> Result<()> {
+    ensure!(
+        !host.is_empty()
+            && !host.starts_with('-')
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"@._-".contains(&c)),
+        "invalid SSH destination"
+    );
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -114,7 +119,11 @@ fn timestamp(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_digit)
 }
 
-pub fn observe(host: &str, ids: &[String]) -> Result<HashMap<String, Observation>> {
+pub fn observe(
+    host: &str,
+    ids: &[String],
+    budget: std::time::Duration,
+) -> Result<HashMap<String, Observation>> {
     ensure!(
         !ids.is_empty() && ids.iter().all(|id| valid_id(id)),
         "invalid job list"
@@ -129,7 +138,8 @@ squeue -rh -u "$owner" -o '%i|%T'"#,
         ids.join(",")
     );
     let mut cmd = Command::new("timeout");
-    cmd.arg("20s");
+    cmd.args(["-k", "1s"])
+        .arg(format!("{}s", budget.as_secs_f64()));
     if host == "local" {
         cmd.args(["sh", "-c"]);
     } else {
