@@ -1,3 +1,4 @@
+mod agent;
 mod delivery;
 mod slurm;
 
@@ -28,6 +29,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Print one matching Slurm event and exit without registering a cue
+    Wait {
+        job: Job,
+        #[arg(long, value_enum, default_value = "terminal")]
+        on: Condition,
+        #[arg(long,value_parser=duration,default_value="60s")]
+        interval: u64,
+        #[arg(long,value_parser=duration)]
+        timeout: Option<u64>,
+    },
+    /// Inspect local tools without sending prompts or notifications
+    Doctor,
     /// Follow an existing Slurm job on an SSH host or local
     Watch {
         #[arg(value_name = "HOST:JOB_ID")]
@@ -87,7 +100,7 @@ fn duration(s: &str) -> Result<u64> {
         .context("duration must be positive and at most 3650 days")
 }
 
-#[derive(Args, Serialize, Deserialize)]
+#[derive(Args, Clone, Default, Serialize, Deserialize)]
 struct Route {
     /// Comma-separated destinations (local history is always kept)
     #[arg(long, value_delimiter = ',', default_value = "log")]
@@ -95,6 +108,15 @@ struct Route {
     /// Codex thread UUID or name (defaults to CODEX_THREAD_ID at registration)
     #[arg(long)]
     thread: Option<String>,
+    /// Claude Code session UUID
+    #[arg(long)]
+    claude_session: Option<String>,
+    /// Antigravity conversation UUID
+    #[arg(long)]
+    agy_conversation: Option<String>,
+    /// Workspace for a headless agent (defaults to the registration directory)
+    #[arg(long)]
+    cwd: Option<PathBuf>,
     /// Optional context or review instructions
     #[arg(long)]
     message: Option<String>,
@@ -122,7 +144,7 @@ impl Route {
         } else {
             ensure!(self.thread.is_none(), "--thread requires --notify codex");
         }
-        Ok(())
+        agent::validate(self)
     }
 }
 
@@ -343,7 +365,7 @@ impl State {
                             .collect(),
                     };
                     self.history.push(event);
-                    fired.push((cue.route.notify.clone(), cue.route.thread.clone()));
+                    fired.push(cue.route.clone());
                     changed = true;
                     matches!(
                         cue.trigger,
@@ -359,24 +381,24 @@ impl State {
         if changed {
             self.save(path)?;
         }
-        for (i, (targets, thread)) in fired.into_iter().enumerate() {
+        for (i, route) in fired.into_iter().enumerate() {
             let event = &mut self.history[first + i];
-            for (j, target) in targets.into_iter().enumerate() {
-                event.delivery[j] =
-                    match delivery::deliver(target, thread.as_deref(), &event.message) {
-                        Ok(()) => format!(
-                            "{target:?}: {}",
-                            match target {
-                                Target::Log => "recorded",
-                                Target::Codex => "queued",
-                                Target::Slack => "accepted",
-                            }
-                        ),
-                        Err(e) => {
-                            failed = true;
-                            format!("{target:?}: {e:#}")
+            for (j, target) in route.notify.iter().copied().enumerate() {
+                event.delivery[j] = match delivery::deliver(target, &route, &event.message) {
+                    Ok(()) => format!(
+                        "{target:?}: {}",
+                        match target {
+                            Target::Log => "recorded",
+                            Target::Codex => "queued",
+                            Target::Slack => "accepted",
+                            Target::Claude | Target::Agy => "completed",
                         }
-                    };
+                    ),
+                    Err(e) => {
+                        failed = true;
+                        format!("{target:?}: {e:#}")
+                    }
+                };
             }
             if !json {
                 show_event(event);
@@ -402,8 +424,68 @@ fn show_event(e: &Event) {
     println!("{} {} [{}]", e.at, e.message, e.delivery.join(", "));
 }
 
+fn wait(job: Job, on: Condition, interval: u64, timeout: Option<u64>, json: bool) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut cue = Cue {
+        id: 0,
+        trigger: Trigger::Watch {
+            job,
+            on,
+            state: "NEW".into(),
+        },
+        route: Route::default(),
+    };
+    let remaining = || {
+        timeout.map_or(Duration::MAX, |t| {
+            Duration::from_secs(t).saturating_sub(start.elapsed())
+        })
+    };
+    loop {
+        ensure!(!remaining().is_zero(), "wait timed out");
+        let Trigger::Watch { job, .. } = &cue.trigger else {
+            unreachable!()
+        };
+        let key = format!("{}:{}", job.host, job.id);
+        let mut jobs = BTreeMap::new();
+        match slurm::observe(&job.host, std::slice::from_ref(&job.id)) {
+            Ok(mut rows) => {
+                if let Some(obs) = rows.remove(&job.id) {
+                    jobs.insert(key, obs);
+                }
+            }
+            Err(e) => eprintln!("{e:#}"),
+        }
+        match cue.check(0, &jobs) {
+            Decision::Fire(message) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"message":message,"trigger":cue.trigger})
+                    );
+                } else {
+                    println!("{message}");
+                }
+                return Ok(());
+            }
+            Decision::Skip => bail!("job ended without matching the condition"),
+            Decision::Wait => std::thread::sleep(remaining().min(Duration::from_secs(interval))),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let Cli { action, json } = Cli::parse();
+    match action {
+        Action::Wait {
+            job,
+            on,
+            interval,
+            timeout,
+        } => return wait(job, on, interval, timeout, json),
+        Action::Doctor => return agent::doctor(json),
+        _ => {}
+    }
     let path = state_path()?;
     let lock = File::options()
         .create(true)
@@ -420,6 +502,7 @@ fn main() -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let repeat = matches!(action, Action::Every(_));
     let (trigger, mut route) = match action {
+        Action::Wait { .. } | Action::Doctor => unreachable!(),
         Action::List => {
             if json {
                 println!("{}", serde_json::to_string(&state.active)?);

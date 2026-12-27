@@ -145,3 +145,86 @@ fn heartbeat_waits_for_running_and_retires_at_termination() {
     assert_eq!(s.run(&["reconcile"], true), serde_json::json!([]));
     assert_eq!(s.run(&["list"], true), serde_json::json!([]));
 }
+
+#[test]
+fn wait_does_not_register_or_lock() {
+    let s = Sandbox::new();
+    s.script("ssh", "printf '42|FAILED|1:0|2025|2025\\n@QUEUE\\n'");
+    let r = s.run(
+        &["wait", "test:42", "--on", "failure", "--timeout", "5s"],
+        true,
+    );
+    assert_eq!(r["trigger"]["state"], "FAILED");
+    s.run(&["wait", "test:42", "--on", "completed"], false);
+    assert!(!s.0.path().join("state").exists());
+}
+
+#[test]
+fn agents_validate_session_and_run_in_registration_workspace() {
+    let s = Sandbox::new();
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let dir = s.0.path().join("project with space");
+    fs::create_dir(&dir).unwrap();
+    s.script(
+        "claude",
+        r#"if [ "$1" = agents ]; then echo '[]'; exit; fi
+test "$1" = --resume
+test "$5" = -p
+touch claude-ran
+printf '{"session_id":"%s","subtype":"success","is_error":false}' "$2""#,
+    );
+    s.script(
+        "agy",
+        r#"test "$1" = --conversation
+touch agy-ran
+printf '{"conversation_id":"%s","status":"SUCCESS"}' "$2""#,
+    );
+    s.run(
+        &[
+            "emit",
+            "review",
+            "--notify",
+            "claude,agy",
+            "--cwd",
+            dir.to_str().unwrap(),
+            "--claude-session",
+            uuid,
+            "--agy-conversation",
+            uuid,
+        ],
+        true,
+    );
+    assert!(dir.join("claude-ran").exists() && dir.join("agy-ran").exists());
+    s.script(
+        "agy",
+        "echo '{\"conversation_id\":\"different\",\"status\":\"SUCCESS\"}'",
+    );
+    s.run(
+        &[
+            "emit",
+            "review",
+            "--notify",
+            "agy",
+            "--agy-conversation",
+            uuid,
+        ],
+        false,
+    );
+    s.script(
+        "claude",
+        &format!("echo '[{{\"sessionId\":\"{uuid}\",\"state\":\"working\"}}]'"),
+    );
+    let fail = s.run(
+        &[
+            "emit",
+            "review",
+            "--notify",
+            "claude",
+            "--claude-session",
+            uuid,
+        ],
+        false,
+    );
+    assert!(fail[0]["delivery"][0].as_str().unwrap().contains("active"));
+    s.run(&["after", "1m", "--notify", "agy"], false);
+}

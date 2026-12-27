@@ -12,14 +12,17 @@ use std::{
 pub enum Target {
     Log,
     Codex,
+    Claude,
+    Agy,
     Slack,
 }
 
-pub fn deliver(target: Target, thread: Option<&str>, message: &str) -> Result<()> {
+pub fn deliver(target: Target, route: &crate::Route, message: &str) -> Result<()> {
     match target {
         Target::Log => {}
+        Target::Claude | Target::Agy => return crate::agent::run(target, route, message),
         Target::Codex => {
-            let thread = thread.context("missing Codex thread")?;
+            let thread = route.thread.as_deref().context("missing Codex thread")?;
             let out = Command::new("timeout")
                 .args([
                     "30s",
